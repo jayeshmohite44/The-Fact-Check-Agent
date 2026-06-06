@@ -6,6 +6,19 @@ from typing import Dict, Iterable, List
 import requests
 from pypdf import PdfReader
 
+LLM_REQUEST_TIMEOUT = 60
+SEARCH_REQUEST_TIMEOUT = 30
+MAX_CLAIMS_TO_EXTRACT = 10
+MAX_CLAIM_EXTRACTION_CHARS = 12000
+
+
+def _require_api_key(api_key: str, provider_name: str) -> str:
+    key = (api_key or "").strip()
+    if not key:
+        raise ValueError(f"Missing API key for {provider_name}")
+    return key
+
+
 def extract_text_from_pdf(pdf_bytes: bytes) -> str:
     """Extract plain text from all pages of a PDF."""
     reader = PdfReader(BytesIO(pdf_bytes))
@@ -14,15 +27,17 @@ def extract_text_from_pdf(pdf_bytes: bytes) -> str:
 
 
 def _chat_completion(messages: List[Dict[str, str]], api_key: str, model: str, base_url: str) -> str:
+    key = _require_api_key(api_key, "LLM")
+    # This app targets OpenAI-compatible APIs that expose /v1/chat/completions.
     base = base_url.rstrip("/")
     if not base.endswith("/v1"):
         base = f"{base}/v1"
 
     response = requests.post(
         f"{base}/chat/completions",
-        headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
+        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
         json={"model": model, "messages": messages, "temperature": 0},
-        timeout=60,
+        timeout=LLM_REQUEST_TIMEOUT,
     )
     response.raise_for_status()
     payload = response.json()
@@ -43,18 +58,21 @@ def _parse_claims(raw_text: str) -> List[str]:
 
     claims = []
     for line in text.splitlines():
-        line = line.strip().lstrip("-•0123456789. ").strip()
+        line = line.strip().lstrip("-•0123456789. ")
         if line:
             claims.append(line)
     return claims
 
 
 def extract_claims(text: str, api_key: str, model: str, base_url: str) -> List[str]:
-    sample = text[:12000]
+    # Keep prompt size bounded to control LLM token cost/latency on large PDFs.
+    # Claims outside this leading window may be missed.
+    sample = text[:MAX_CLAIM_EXTRACTION_CHARS]
     prompt = (
-        "Extract up to 10 factual claims from the text. "
+        f"Extract up to {MAX_CLAIMS_TO_EXTRACT} factual claims from the text. "
         "Return ONLY a JSON array of short claim strings, no markdown."
     )
+    # Keep a line-based fallback parser because LLMs may occasionally ignore strict JSON instructions.
     raw = _chat_completion(
         [
             {"role": "system", "content": "You extract verifiable factual claims."},
@@ -68,11 +86,12 @@ def extract_claims(text: str, api_key: str, model: str, base_url: str) -> List[s
 
 
 def search_serper(claim: str, api_key: str, max_results: int = 5) -> List[Dict[str, str]]:
+    key = _require_api_key(api_key, "Serper")
     response = requests.post(
         "https://google.serper.dev/search",
-        headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+        headers={"X-API-KEY": key, "Content-Type": "application/json"},
         json={"q": claim, "num": max_results},
-        timeout=30,
+        timeout=SEARCH_REQUEST_TIMEOUT,
     )
     response.raise_for_status()
     data = response.json()
@@ -88,17 +107,18 @@ def search_serper(claim: str, api_key: str, max_results: int = 5) -> List[Dict[s
 
 
 def search_tavily(claim: str, api_key: str, max_results: int = 5) -> List[Dict[str, str]]:
+    key = _require_api_key(api_key, "Tavily")
     response = requests.post(
         "https://api.tavily.com/search",
         json={
-            "api_key": api_key,
+            "api_key": key,
             "query": claim,
             "search_depth": "advanced",
             "max_results": max_results,
             "include_answer": False,
             "include_raw_content": False,
         },
-        timeout=30,
+        timeout=SEARCH_REQUEST_TIMEOUT,
     )
     response.raise_for_status()
     data = response.json()
@@ -135,12 +155,13 @@ def verify_claim(claim: str, evidence: List[Dict[str, str]], api_key: str, model
     if not evidence:
         return {
             "Status": "Inaccurate",
-            "Evidence": "No search evidence found",
+            "Evidence": "Insufficient evidence",
             "Source": "",
         }
 
     prompt = (
-        "Given a claim and evidence snippets, classify the claim as Verified, Inaccurate, or False. "
+        "Given a claim and evidence snippets, classify it using exactly one of: Verified, Inaccurate, or False. "
+        "You may also use equivalents like true/supported for Verified and incorrect/debunked for False. "
         "Return only JSON object with keys status, evidence, source_url."
     )
     raw = _chat_completion(
@@ -174,7 +195,9 @@ def verify_claim(claim: str, evidence: List[Dict[str, str]], api_key: str, model
 def search_claim(claim: str, provider: str, search_key: str) -> List[Dict[str, str]]:
     if provider == "Serper":
         return search_serper(claim, search_key)
-    return search_tavily(claim, search_key)
+    if provider == "Tavily":
+        return search_tavily(claim, search_key)
+    raise ValueError(f"Unsupported search provider: {provider}")
 
 
 def verify_claims(
@@ -193,5 +216,12 @@ def verify_claims(
     return rows
 
 
-def read_key(explicit_key: str, env_name: str) -> str:
-    return (explicit_key or "").strip() or os.getenv(env_name, "").strip()
+def read_key(explicit_key: str, *env_names: str) -> str:
+    value = (explicit_key or "").strip()
+    if value:
+        return value
+    for env_name in env_names:
+        env_value = os.getenv(env_name, "").strip()
+        if env_value:
+            return env_value
+    return ""

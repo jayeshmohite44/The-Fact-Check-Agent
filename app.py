@@ -28,7 +28,7 @@ if st.button("Verify Claims", type="primary"):
         st.error("Please upload a PDF file.")
         st.stop()
 
-    llm_key = read_key(llm_api_key, "LLM_API_KEY") or read_key(llm_api_key, "OPENAI_API_KEY")
+    llm_key = read_key(llm_api_key, "LLM_API_KEY", "OPENAI_API_KEY")
     if search_provider == "Serper":
         search_key = read_key(search_api_key, "SERPER_API_KEY")
     else:
